@@ -247,11 +247,11 @@ class ContextBuilder:
         time_str = now.strftime("%I:%M %p")
         date_str = now.strftime("%A, %B %d, %Y")
 
-        settings = SettingsService()
-        app_name = settings.get_app_name()
-        user_name = settings.get_user_name()
-        kb_path = settings.get_kb_path()
-        storage_path = settings.get_maki_sync_path()
+        settings = self.settings
+        app_name = settings.get_app_name() if settings else os.getenv("APP_NAME", "MakiAI")
+        user_name = settings.get_user_name() if settings else os.getenv("USER_NAME", "Sir")
+        kb_path = settings.get_kb_path() if settings else os.getenv("KB_PATH", r"C:\Knowledge-Base")
+        storage_path = settings.get_maki_sync_path() if settings else os.getenv("MAKI_SYNC_PATH", r"C:\MakiSync Storage")
 
         personality = build_maki_personality(app_name, user_name, kb_path, storage_path)
 

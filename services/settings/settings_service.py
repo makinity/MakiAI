@@ -74,9 +74,9 @@ class SettingsService:
     def _sync_initial_env(self) -> None:
         """
         Initial sync on startup:
-        1. Read values from .env file directly (not stale os.environ).
-        2. Seed SQLite with any keys that exist in .env if not already set.
-        3. Load all SQLite values into os.environ with override=True.
+        1. Read values from .env file directly.
+        2. Sync any non-empty keys from .env into SQLite app_config.
+        3. Load all values into os.environ with override=True.
         """
         try:
             # Read .env file directly
@@ -85,19 +85,15 @@ class SettingsService:
                 env_file_values = dotenv_values(str(ENV_FILE))
 
             with self._get_db_connection() as conn:
-                # Get existing DB keys
-                cursor = conn.execute("SELECT key, value FROM app_config")
-                db_values = {row["key"]: row["value"] for row in cursor.fetchall()}
-
-                # If .env has values not in DB or DB is empty, seed from .env
+                # If .env has values, sync them into SQLite
                 for k, v in env_file_values.items():
-                    if v and (k not in db_values or not db_values[k]):
+                    if v and str(v).strip():
+                        val_str = str(v).strip()
                         conn.execute("""
                             INSERT INTO app_config (key, value, updated_at)
                             VALUES (?, ?, CURRENT_TIMESTAMP)
                             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
-                        """, (k, str(v)))
-                        db_values[k] = str(v)
+                        """, (k, val_str))
 
                 conn.commit()
 

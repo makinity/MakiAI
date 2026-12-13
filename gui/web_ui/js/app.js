@@ -460,15 +460,14 @@
 
         state.pollRequestActive = true;
         try {
-            applyBackendState(await state.bridge.get_ui_state());
-            renderAll();
+            const data = await state.bridge.get_ui_state();
+            if (data) {
+                applyBackendState(data);
+                renderAll();
+            }
         } catch (error) {
-            state.status = {
-                label: "UI state refresh failed.",
-                state: "error",
-            };
-            renderAll();
-            stopStatePolling();
+            console.warn("[App] UI state refresh notice:", error);
+            // Don't kill polling loop on temporary bridge latency
         } finally {
             state.pollRequestActive = false;
         }

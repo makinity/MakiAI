@@ -58,6 +58,7 @@ class TTSService:
         self.on_speaking_end = on_speaking_end or (lambda: None)
         self.on_error = on_error or (lambda msg: print(f"[TTSService] Error: {msg}"))
         self.use_fallback = use_fallback
+        self.on_spoke_audio: Callable[[str, bytes, str], None] | None = None
         self.ducker = AudioDuckingService(duck_ratio=0.30)
 
         # Voice engine selection (Default: direct edge-tts for zero latency)
@@ -75,11 +76,22 @@ class TTSService:
     # ─── Pygame Init ──────────────────────────────────────────────────────────
 
     def _init_pygame(self) -> None:
-        """Initialize pygame mixer for audio playback."""
+        """Initialize pygame mixer for audio playback, routing to VB-CABLE when available."""
         try:
-            pygame.mixer.init(frequency=22050, size=-16, channels=1, buffer=512)
+            try:
+                import pygame._sdl2.audio as sdl2_audio
+                playback_devices = sdl2_audio.get_audio_device_names(False)
+                cable_dev = next((d for d in playback_devices if "CABLE Input" in d), None)
+            except Exception:
+                cable_dev = None
+
+            if cable_dev:
+                pygame.mixer.init(frequency=22050, size=-16, channels=1, buffer=512, devicename=cable_dev)
+                print(f"[TTSService] pygame mixer initialized on Virtual Cable: {cable_dev}")
+            else:
+                pygame.mixer.init(frequency=22050, size=-16, channels=1, buffer=512)
+                print("[TTSService] pygame mixer initialized on default device.")
             self._pygame_initialized = True
-            print("[TTSService] pygame mixer initialized.")
         except Exception as e:
             print(f"[TTSService] pygame init failed: {e}")
             self._pygame_initialized = False
@@ -107,6 +119,26 @@ class TTSService:
             target=self._speak_thread,
             args=(clean,),
             name="TTSThread",
+            daemon=True,
+        )
+        thread.start()
+
+    def speak_stream(self, sentence_generator) -> None:
+        """
+        Pipelined sentence stream TTS.
+        Synthesizes and begins playing Sentence 1 immediately while sentences 2+
+        are generated and synthesized in the background concurrently.
+        """
+        if self._speaking:
+            return
+
+        self._speaking = True
+        self.on_speaking_start()
+
+        thread = threading.Thread(
+            target=self._speak_stream_thread,
+            args=(sentence_generator,),
+            name="TTSStreamThread",
             daemon=True,
         )
         thread.start()
@@ -157,6 +189,90 @@ class TTSService:
         import time
         return self._speaking or (time.time() - getattr(self, "_last_spoke_time", 0.0) < cooldown_seconds)
 
+    def _synthesize_text(self, text: str) -> tuple[str | None, bool]:
+        """Synthesize text using the best available engine (ElevenLabs -> Edge TTS -> SAPI5)."""
+        clean = self._strip_markdown(text)
+        if not clean:
+            return None, False
+
+        # Attempt 1: ElevenLabs
+        if (
+            not self._elevenlabs_disabled
+            and self.elevenlabs_api_key
+            and self.elevenlabs_api_key not in ("", "your_elevenlabs_api_key_here")
+        ):
+            tmp_path, success = self._generate_elevenlabs(clean)
+            if success:
+                return tmp_path, True
+
+        # Attempt 2: Edge TTS fallback
+        if self.use_fallback:
+            tmp_path, success = self._generate_edge_tts(clean)
+            if success:
+                return tmp_path, True
+
+        # Attempt 3: Windows Native SAPI5
+        return self._generate_sapi5(clean)
+
+    def _speak_stream_thread(self, sentence_generator) -> None:
+        """Pipelined concurrent synthesis and gapless sequential playback."""
+        import time
+        import queue
+        self._speaking = True
+        self.on_speaking_start()
+
+        audio_queue = queue.Queue(maxsize=15)
+        temp_files_to_cleanup = []
+
+        def producer():
+            try:
+                for sentence in sentence_generator:
+                    if not self._speaking:
+                        break
+                    sentence_str = str(sentence).strip()
+                    if not sentence_str:
+                        continue
+                    audio_path, success = self._synthesize_text(sentence_str)
+                    if success and audio_path:
+                        audio_queue.put(audio_path)
+            except Exception as e:
+                print(f"[TTSService] Stream producer error: {e}")
+            finally:
+                audio_queue.put(None)
+
+        prod_thread = threading.Thread(target=producer, daemon=True, name="TTSProducerThread")
+        prod_thread.start()
+
+        try:
+            try:
+                self.ducker.duck()
+            except Exception:
+                pass
+
+            while True:
+                audio_path = audio_queue.get()
+                if audio_path is None:
+                    break
+                temp_files_to_cleanup.append(audio_path)
+                self._play_audio(audio_path)
+
+        except Exception as e:
+            self.on_error(f"TTS stream playback error: {e}")
+        finally:
+            try:
+                self.ducker.unduck()
+            except Exception:
+                pass
+            for p in temp_files_to_cleanup:
+                try:
+                    if Path(p).exists():
+                        Path(p).unlink()
+                except Exception:
+                    pass
+            self._speaking = False
+            self._last_spoke_time = time.time()
+            self.on_speaking_end()
+
     def _speak_thread(self, text: str) -> None:
         """
         Background thread: generate single continuous audio stream and play it.
@@ -166,28 +282,18 @@ class TTSService:
         self._speaking = True
         self.on_speaking_start()
 
-        tmp_path = None
-        success = False
+        tmp_path, success = self._synthesize_text(text)
 
         try:
-            # ── Attempt 1: ElevenLabs (if key is set and quota not exceeded) ──
-            if (
-                not self._elevenlabs_disabled
-                and self.elevenlabs_api_key
-                and self.elevenlabs_api_key not in ("", "your_elevenlabs_api_key_here")
-            ):
-                tmp_path, success = self._generate_elevenlabs(text)
-
-            # ── Attempt 2: Edge TTS fallback ──────────────────────────────────
-            if not success and self.use_fallback:
-                tmp_path, success = self._generate_edge_tts(text)
-
-            # ── Attempt 3: Windows Native SAPI5 (100% Offline Zero-Drop) ──────
-            if not success:
-                tmp_path, success = self._generate_sapi5(text)
-
-            # ── Play continuous audio ─────────────────────────────────────────
             if success and tmp_path:
+                try:
+                    with open(tmp_path, "rb") as af:
+                        raw_bytes = af.read()
+                    if getattr(self, "on_spoke_audio", None) and raw_bytes:
+                        self.on_spoke_audio(text, raw_bytes, "mp3")
+                except Exception as ex_audio:
+                    print(f"[TTSService] on_spoke_audio notice: {ex_audio}")
+
                 try:
                     self.ducker.duck()
                 except Exception:

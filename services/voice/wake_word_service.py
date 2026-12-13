@@ -157,11 +157,11 @@ class WakeWordService:
     def _listen_loop(self) -> None:
         print("[WakeWordService] Starting listen loop...")
 
-        # One shared recognizer for the loop
+        # One shared recognizer for the loop with ultra-fast phrase cutoff
         recognizer = sr.Recognizer()
         recognizer.dynamic_energy_threshold = False
-        recognizer.pause_threshold = 0.8
-        recognizer.non_speaking_duration = 0.5
+        recognizer.pause_threshold = 0.45          # Fast 450ms silence detection after phrase (saves ~350ms)
+        recognizer.non_speaking_duration = 0.35     # Fast pre/post buffer
         recognizer.phrase_threshold = 0.1
         recognizer.energy_threshold = 420
 

@@ -139,6 +139,30 @@
     }
 
     async function startCall() {
+        const urlParams = new URLSearchParams(window.location.search);
+        const wsOverride = urlParams.get("ws") || localStorage.getItem("makiai_ws_base");
+        if (urlParams.get("ws")) {
+            localStorage.setItem("makiai_ws_base", urlParams.get("ws"));
+        }
+
+        const useJitsi =
+            urlParams.get("jitsi") === "1" ||
+            (window.location.hostname.endsWith("vercel.app") && !wsOverride);
+        if (useJitsi) {
+            const room = urlParams.get("room") || "MakiAI-Private-Remote-Hub-Mark";
+            const jitsiUrl =
+                `https://meet.jit.si/${encodeURIComponent(room)}#` +
+                "config.prejoinPageEnabled=false" +
+                "&config.prejoinConfig.enabled=false" +
+                "&config.startWithAudioMuted=false" +
+                "&config.disableDeepLinking=true" +
+                "&userInfo.displayName=%22Mark%22";
+            setCallStatus("connecting", "Joining Jitsi...");
+            addTranscriptBubble("Connecting via Jitsi WebRTC room...", "system");
+            window.location.assign(jitsiUrl);
+            return;
+        }
+
         setCallStatus("connecting", "Connecting...");
         addTranscriptBubble("Connecting to MakiAI server...", "system");
 
@@ -171,12 +195,7 @@
                 video: false,
             });
 
-            // 3. Connect WebSocket (supports ?ws=wss://... or localStorage override when hosted on Vercel)
-            const urlParams = new URLSearchParams(window.location.search);
-            const wsOverride = urlParams.get("ws") || localStorage.getItem("makiai_ws_base");
-            if (urlParams.get("ws")) {
-                localStorage.setItem("makiai_ws_base", urlParams.get("ws"));
-            }
+            // 3. Connect WebSocket (supports ?ws=wss://... or localStorage override)
             const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
             const wsBase = wsOverride ? wsOverride.replace(/\/+$/, "") : `${protocol}//${window.location.host}`;
             const wsUrl = `${wsBase}/ws/phone-stream?pin=${encodeURIComponent(state.pin)}`;

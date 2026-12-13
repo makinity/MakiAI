@@ -1,5 +1,5 @@
-"""
-MakiAI — Entry Point
+﻿"""
+MakiAI â€” Entry Point
 Launches the modern MakiAI Desktop Interface powered by PyWebView (native WebView2)
 and connects the interactive particle orb, glowing sci-fi HUD, hideable command/status/activity
 panels, voice engine, Push-to-Talk, and AI skills.
@@ -19,7 +19,7 @@ os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 
 
 def handle_exception(exc_type, exc_value, exc_traceback):
-    """Global exception handler — log crashes without closing the app."""
+    """Global exception handler â€” log crashes without closing the app."""
     if issubclass(exc_type, KeyboardInterrupt):
         sys.__excepthook__(exc_type, exc_value, exc_traceback)
         return
@@ -310,6 +310,27 @@ def bootstrap_maki_services():
     except Exception as e:
         print(f"[MakiAI] Mobile Phone bridge init error: {e}")
 
+    # 11. Supabase Remote Hub Bridge & Auto-Pinger (24/7 Keep-Alive Link)
+    try:
+        from services.remote.supabase_bridge import SupabaseBridge
+        supabase_bridge = SupabaseBridge(
+            orchestrator=orchestrator,
+            state_manager=state_manager,
+            tts_service=tts_service,
+            stt_service=stt_service,
+        )
+        supabase_bridge.start()
+        tts_service.on_spoke_audio = supabase_bridge.on_tts_spoke_audio
+        if hasattr(tts_service, 'on_spoke'):
+            _orig_spoke = tts_service.on_spoke
+            tts_service.on_spoke = lambda text: (_orig_spoke(text) if _orig_spoke else None, supabase_bridge.push_tts_response(text))
+
+        # Supabase Auto-Pinger: Prevents Supabase 7-day auto-pause
+        from services.remote.supabase_pinger import supabase_pinger
+        supabase_pinger.start()
+    except Exception as e:
+        print(f"[MakiAI] Supabase bridge/pinger init error: {e}")
+
     return ui_api, settings
 
 
@@ -342,7 +363,7 @@ def main() -> None:
             ES_CONTINUOUS = 0x80000000
             ES_SYSTEM_REQUIRED = 0x00000001
             ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
-            print("[SystemPower] ⚡ Windows sleep prevention active (CPU & Network stay awake for remote calls/tunnels).")
+            print("[SystemPower] âš¡ Windows sleep prevention active (CPU & Network stay awake for remote calls/tunnels).")
     except Exception as e:
         print(f"[SystemPower] Sleep prevention warning: {e}")
 
@@ -372,3 +393,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+

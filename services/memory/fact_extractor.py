@@ -71,16 +71,25 @@ class FactExtractor:
         self.ai_service = ai_service
 
     def should_extract(self, user_text: str) -> bool:
-        """Heuristic check to skip purely operational or trivial commands."""
+        """Heuristic check to only extract when user explicitly declares personal facts/preferences."""
         cleaned = user_text.lower().strip()
         if len(cleaned) < 8:
+            return False
+
+        # If it's a question or inquiry, do NOT waste LLM tokens on fact extraction
+        if cleaned.endswith("?") or re.search(r"^(who|what|when|where|why|how|do\s+you|can\s+you|could\s+you|is\s+it|are\s+you|tell\s+me|show\s+me|explain|search)\b", cleaned):
             return False
 
         for pattern in SKIP_PATTERNS:
             if re.search(pattern, cleaned):
                 return False
 
-        return True
+        # Only extract if there is a declarative personal/project marker
+        DECLARATIVE_MARKERS = [
+            r"\b(remember|keep in mind|note that|don't forget|my name is|i am|i live|i work|i prefer|my favorite|my project|my assignment|my goal|my email|my phone)\b",
+            r"\b(i like|i love|i hate|i dislike|my schedule|my deadline|my girlfriend|my friend|my colleague|my brother|my sister|my mother|my father)\b",
+        ]
+        return any(re.search(pat, cleaned) for pat in DECLARATIVE_MARKERS)
 
     def extract_async(self, user_text: str, assistant_response: str) -> None:
         """Trigger background extraction in a detached daemon thread."""

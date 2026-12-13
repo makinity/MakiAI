@@ -13,7 +13,11 @@ from pathlib import Path
 from typing import Tuple
 
 from core.state_manager import StateManager, AppState
+from services.ai.agent_loop import AgentLoop
+from services.browser.cdp_browser import CDPBrowserService
+from services.browser.flow_automator import FlowAutomator
 from services.computer.computer_router import ComputerRouter
+from services.computer.desktop_gui import DesktopGUIService
 from services.ai.kiro_service import KiroService
 from services.memory.fact_extractor import FactExtractor
 from services.ai.trace_service import ExecutionTraceService
@@ -123,8 +127,12 @@ class Orchestrator:
         cleaned_cmd = text.strip()
 
         try:
-            response, handler_name, is_fallback, cleaned_cmd = self._route_with_meta(text.strip())
-            if response:
+            routed_item, handler_name, is_fallback, cleaned_cmd = self._route_with_meta(text.strip())
+            if hasattr(routed_item, "__iter__") and not isinstance(routed_item, (str, bytes, dict)):
+                # Streaming response generator for low-latency Time-To-First-Audio (TTFA)
+                response = self._speak_stream(routed_item)
+            elif routed_item:
+                response = str(routed_item)
                 self._speak(response)
         except Exception as e:
             print(f"[Orchestrator] Error handling command: {e}")
@@ -323,6 +331,21 @@ class Orchestrator:
                     self._homework_skill = skill
                 return result, f"Skill:{skill_name}", False, cleaned
 
+        # 1.5 Autonomous multi-step AgentLoop (general browser/file/shell/vision tasks)
+        if self.gemini_service and self._should_use_agent_loop(cleaned):
+            context = self._build_context(cleaned)
+            loop = AgentLoop(self.gemini_service, tracer=getattr(self, "trace_service", None), max_steps=14)
+            browser = CDPBrowserService()
+            flow = FlowAutomator(browser)
+            desktop = DesktopGUIService(self.gemini_service)
+            loop.attach_browser_tools(browser, flow)
+            loop.attach_desktop_tools(desktop)
+            try:
+                res = loop.run(cleaned, system_context=context)
+                return res, "AgentLoop:Autonomous", False, cleaned
+            finally:
+                browser.close()
+
         # 2. Computer control
         result = self.computer_router.handle(cleaned)
         if result:
@@ -332,6 +355,9 @@ class Orchestrator:
         # Inject KB context for project/coding/personal questions
         if self.gemini_service:
             context = self._build_context(cleaned)
+            if hasattr(self.gemini_service, "send_stream_sentences") and self.tts_service and hasattr(self.tts_service, "speak_stream"):
+                return self.gemini_service.send_stream_sentences(cleaned, context), "Fallback:GroqStream", True, cleaned
+
             raw_ai_res = self.gemini_service.send(cleaned, context)
 
             # Safety intercept: If the LLM returned a raw tool JSON (e.g. {"app": "gmail", ...})
@@ -344,6 +370,33 @@ class Orchestrator:
             return raw_ai_res, "Fallback:Gemini", True, cleaned
 
         return f"I heard: {cleaned}. Full AI will be connected once your API key is set.", "Fallback:Stub", True, cleaned
+
+    def _should_use_agent_loop(self, text: str) -> bool:
+        """Detect general multi-step tasks (URLs, file paths, browser/shell/vision actions)."""
+        if re.search(r"https?://|[A-Za-z]:\\", text, re.IGNORECASE):
+            return True
+        low = text.lower()
+        return any(
+            kw in low
+            for kw in (
+                "autonomous",
+                "run command",
+                "run script",
+                "inspect image",
+                "read file",
+                "write file",
+                "list folder",
+                "list directory",
+                "download from",
+                "go to ",
+                "check website",
+                "scrape ",
+                "desktop",
+                "click ",
+                "screenshot",
+                "focus window",
+            )
+        )
 
     def _match_kiro_intent(self, text: str) -> str | None:
         """Detect if the user is delegating a coding instruction to Kiro."""
@@ -376,6 +429,37 @@ class Orchestrator:
         if self.context_builder:
             return self.context_builder.build_topic_context(text)
         return LIGHT_SYSTEM_PROMPT
+
+    def _speak_stream(self, sentence_generator) -> str:
+        """
+        Stream sentence chunks to TTS for sub-second Time-To-First-Audio (TTFA)
+        while capturing the full text for GUI activity logs and memory.
+        """
+        self.state_manager.set_state(AppState.SPEAKING)
+        collected_sentences = []
+        import threading
+        stream_done = threading.Event()
+
+        def tee_generator():
+            try:
+                for sentence in sentence_generator:
+                    if sentence and str(sentence).strip():
+                        text = str(sentence).strip()
+                        collected_sentences.append(text)
+                        yield text
+            finally:
+                stream_done.set()
+
+        if self.tts_service and hasattr(self.tts_service, "speak_stream"):
+            self.tts_service.speak_stream(tee_generator())
+            # Wait for the LLM token generation stream to finish (usually ~350-500ms)
+            stream_done.wait(timeout=10.0)
+        else:
+            full_text = " ".join(tee_generator())
+            self._speak(full_text)
+            return full_text
+
+        return " ".join(collected_sentences) if collected_sentences else "I'm right here, sir."
 
     def _speak(self, text: str) -> None:
         """

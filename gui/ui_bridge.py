@@ -53,8 +53,9 @@ class MakiUIApi:
         self._activity: List[Dict[str, str]] = []
         self._auto_listen_enabled = True
         self._command_busy = False
-        self._session_active = False
+        self._session_active = True
         self._session_expires_at = 0.0
+        self._call_mode = False
         self._last_command_text = ""
         self._last_command_time = 0.0
         self._active_modal: Optional[Dict[str, Any]] = None
@@ -87,6 +88,9 @@ class MakiUIApi:
             self.wake_word_service.on_wake = self._on_wake_detected
             self.wake_word_service.on_wake_with_command = self._on_wake_with_command
 
+        # Auto-start Always-On Continuous Voice Listener on boot!
+        self._start_active_session()
+
     # ─── State Mapping ────────────────────────────────────────────────────────
 
     def _on_app_state_changed(self, new_state: AppState) -> None:
@@ -117,7 +121,7 @@ class MakiUIApi:
     def _start_active_session(self, initial_command: str = "") -> None:
         """Start or refresh the 15-second active conversation session."""
         self._session_active = True
-        self._session_expires_at = time.time() + 15.0
+        self._session_expires_at = time.time() + 120.0
         threading.Thread(
             target=self._session_worker,
             args=(initial_command,),
@@ -126,25 +130,24 @@ class MakiUIApi:
         ).start()
 
     def _session_worker(self, initial_command: str = "") -> None:
-        """Runs the active listening session without requiring 'Hey Maki'."""
+        """Runs continuous 24/7 hands-free listening without needing PTT or wake word."""
         import re
 
         if initial_command:
             self._handle_voice_command_sync(initial_command)
-            self._session_expires_at = time.time() + 15.0
 
         recognizer = sr.Recognizer()
-        recognizer.dynamic_energy_threshold = False
-        recognizer.energy_threshold = 420
-        recognizer.pause_threshold = 0.65
-        recognizer.non_speaking_duration = 0.45
+        recognizer.dynamic_energy_threshold = True
+        recognizer.energy_threshold = 180
+        recognizer.dynamic_energy_adjustment_damping = 0.15
+        recognizer.dynamic_energy_ratio = 1.5
+        recognizer.pause_threshold = 0.75
+        recognizer.non_speaking_duration = 0.40
 
-        while self._session_active and self._auto_listen_enabled:
-            # Check timeout (15s of silence)
-            if time.time() > self._session_expires_at:
-                print("[UIBridge] Active session timed out — returning to standby.")
-                self._exit_active_session()
-                return
+        print("[UIBridge] 🎙️ Always-On Continuous Voice Listener is ACTIVE.")
+
+        while self._auto_listen_enabled:
+            self._session_active = True
 
             # Wait while Maki is speaking or PTT is recording + cooldown
             if (self.tts_service and self.tts_service.is_speaking_or_recent(0.6)) or (self.ptt_service and self.ptt_service.is_recording):
@@ -154,7 +157,7 @@ class MakiUIApi:
             try:
                 self.state_manager.set_state(AppState.LISTENING)
                 with sr.Microphone() as source:
-                    audio = recognizer.listen(source, timeout=3.5, phrase_time_limit=8)
+                    audio = recognizer.listen(source, timeout=5.0, phrase_time_limit=12)
 
                 # Gate check: discard if TTS spoke or PTT recorded during listening
                 if (self.tts_service and self.tts_service.is_speaking_or_recent(0.6)) or (self.ptt_service and self.ptt_service.is_recording):
@@ -169,58 +172,44 @@ class MakiUIApi:
 
                 # Discard noise / single random syllables
                 if len(words) == 0 or len(clean_text) < 3:
-                    self.state_manager.set_state(AppState.IDLE)
+                    self.state_manager.set_state(AppState.LISTENING)
                     continue
 
                 if len(words) == 1 and words[0].lower() not in {
                     "weather", "time", "date", "status", "cancel", "stop", "sleep", "restart",
                     "lock", "screenshot", "help", "hello", "hi", "mute", "unmute"
                 }:
-                    print(f"[ActiveSession] Discarded isolated noise token: '{clean_text}'")
-                    self.state_manager.set_state(AppState.IDLE)
+                    self.state_manager.set_state(AppState.LISTENING)
                     continue
 
-                print(f"[ActiveSession] Heard ({provider}): '{clean_text}'")
+                print(f"[AlwaysListening] Heard ({provider}): '{clean_text}'")
 
-                # Check if user asked to sleep/standby
+                # Check if user asked to pause mic
                 clean_lower = clean_text.lower().rstrip(".!?,")
-                standby_phrases = {
-                    "go to sleep", "sleep", "goodbye", "good night", "stop listening",
-                    "never mind", "dismiss", "that's all", "that is all", "standby", "go to standby"
-                }
-                is_standby_phrase = (
-                    clean_lower in standby_phrases or
-                    clean_lower in ["cancel", "cancel that"] or
-                    clean_lower.startswith(("go to sleep", "stop listening", "go to standby"))
-                )
-                is_action_command = any(k in clean_lower for k in [
-                    "meeting", "schedule", "reminder", "timer", "alarm", "event", "zoom",
-                    "remove", "delete", "clear", "forget", "deadline", "video", "clip", "volume", "open", "launch"
-                ])
-
-                if is_standby_phrase and not is_action_command:
-                    self._exit_active_session("Going back to standby, sir.")
+                if clean_lower in ["mute mic", "stop listening", "pause mic"]:
+                    self._auto_listen_enabled = False
+                    self.state_manager.set_state(AppState.IDLE)
+                    if self.tts_service:
+                        self.tts_service.speak("Voice listener paused, sir.")
                     return
 
                 # Execute command directly!
                 self._handle_voice_command_sync(clean_text)
-                # Reset 15s activity timer
-                self._session_expires_at = time.time() + 15.0
 
             except sr.WaitTimeoutError:
-                self.state_manager.set_state(AppState.IDLE)
+                self.state_manager.set_state(AppState.LISTENING)
                 time.sleep(0.05)
             except sr.UnknownValueError:
-                self.state_manager.set_state(AppState.IDLE)
+                self.state_manager.set_state(AppState.LISTENING)
                 time.sleep(0.05)
             except Exception as e:
-                print(f"[ActiveSession] Error: {e}")
-                self.state_manager.set_state(AppState.IDLE)
+                print(f"[AlwaysListening] Notice: {e}")
+                self.state_manager.set_state(AppState.LISTENING)
                 time.sleep(0.2)
 
     def _exit_active_session(self, farewell: str = "") -> None:
         """End active session and restart wake word listener."""
-        self._session_active = False
+        self._session_active = True
         self.state_manager.set_state(AppState.IDLE)
         if farewell:
             self.add_activity("assistant", farewell)
@@ -314,42 +303,55 @@ class MakiUIApi:
 
     def get_ui_state(self) -> Dict[str, Any]:
         """Polled by frontend to keep orb, status badge, and activity synced."""
-        app_state = self.state_manager.get_state()
-        is_speaking = self.tts_service.is_speaking()
+        try:
+            app_state = self.state_manager.get_state() if self.state_manager else AppState.IDLE
+            is_speaking = self.tts_service.is_speaking() if self.tts_service else False
 
-        # Map AppState to frontend state vocabulary ("ready", "listening", "thinking", "speaking", "searching", "error")
-        if is_speaking:
-            frontend_state = "speaking"
-            status_label = "Speaking..."
-        elif app_state == AppState.LISTENING:
-            frontend_state = "listening"
-            status_label = "Listening..."
-        elif app_state == AppState.THINKING:
-            frontend_state = "thinking"
-            status_label = "Thinking..."
-        else:
-            frontend_state = "idle"
-            status_label = "Ready" if self._auto_listen_enabled else "Voice Standby Paused"
+            # Map AppState to frontend state vocabulary ("ready", "listening", "thinking", "speaking", "searching", "idle")
+            if is_speaking:
+                frontend_state = "speaking"
+                status_label = "Speaking..."
+            elif app_state == AppState.LISTENING or getattr(self, "_session_active", False):
+                frontend_state = "listening"
+                status_label = "Listening..."
+            elif app_state == AppState.THINKING or getattr(self, "_command_busy", False):
+                frontend_state = "thinking"
+                status_label = "Thinking..."
+            else:
+                frontend_state = "idle"
+                status_label = "Ready" if self._auto_listen_enabled else "Voice Standby Paused"
 
-        with self._lock:
-            activity_copy = list(self._activity)
-            modal_copy = dict(self._active_modal) if self._active_modal else None
+            with self._lock:
+                activity_copy = list(self._activity)
+                modal_copy = dict(self._active_modal) if self._active_modal else None
 
-        return {
-            "bot_name": self.bot_name,
-            "status": {
-                "label": status_label,
-                "state": frontend_state,
-            },
-            "activity": activity_copy,
-            "active_modal": modal_copy,
-            "mic_active": (app_state == AppState.LISTENING or self._session_active),
-            "auto_listen_enabled": self._auto_listen_enabled,
-            "speaking_active": is_speaking,
-            "command_busy": self._command_busy,
-        }
-
-    # ─── Situational Interactive Modals API ───────────────────────────────────
+            return {
+                "bot_name": self.bot_name or "MakiAI",
+                "status": {
+                    "label": status_label,
+                    "state": frontend_state,
+                },
+                "activity": activity_copy,
+                "active_modal": modal_copy,
+                "mic_active": (app_state == AppState.LISTENING or getattr(self, "_session_active", False)),
+                "auto_listen_enabled": self._auto_listen_enabled,
+                "speaking_active": is_speaking,
+                "command_busy": getattr(self, "_command_busy", False),
+            }
+        except Exception:
+            return {
+                "bot_name": "MakiAI",
+                "status": {
+                    "label": "Ready",
+                    "state": "idle",
+                },
+                "activity": [],
+                "active_modal": None,
+                "mic_active": False,
+                "auto_listen_enabled": True,
+                "speaking_active": False,
+                "command_busy": False,
+            }
 
     def set_active_modal(self, modal_type: str, data: Dict[str, Any]) -> None:
         """Trigger an interactive modal card in the desktop frontend."""
@@ -693,6 +695,17 @@ class MakiUIApi:
         finally:
             self._command_busy = False
 
+
+    def set_call_mode(self, active: bool) -> None:
+        """Enable or disable persistent active listening during a phone call."""
+        self._call_mode = active
+        if active:
+            print("[UIBridge] Live call mode active: continuous listening enabled.")
+            self._start_active_session()
+        else:
+            print("[UIBridge] Live call mode ended: returning to normal standby.")
+            self._exit_active_session()
+
     def toggle_mic(self) -> Dict[str, Any]:
         """Toggle voice standby on or off."""
         self._auto_listen_enabled = not self._auto_listen_enabled
@@ -716,7 +729,7 @@ class MakiUIApi:
     def stop_voice_standby(self) -> Dict[str, Any]:
         """Pause voice listening and stop active conversations."""
         self._auto_listen_enabled = False
-        self._session_active = False
+        self._session_active = True
         if self.wake_word_service and self.wake_word_service.is_running:
             self.wake_word_service.stop()
         self.state_manager.set_state(AppState.IDLE)
