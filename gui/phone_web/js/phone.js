@@ -171,9 +171,15 @@
                 video: false,
             });
 
-            // 3. Connect WebSocket
+            // 3. Connect WebSocket (supports ?ws=wss://... or localStorage override when hosted on Vercel)
+            const urlParams = new URLSearchParams(window.location.search);
+            const wsOverride = urlParams.get("ws") || localStorage.getItem("makiai_ws_base");
+            if (urlParams.get("ws")) {
+                localStorage.setItem("makiai_ws_base", urlParams.get("ws"));
+            }
             const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-            const wsUrl = `${protocol}//${window.location.host}/ws/phone-stream?pin=${encodeURIComponent(state.pin)}`;
+            const wsBase = wsOverride ? wsOverride.replace(/\/+$/, "") : `${protocol}//${window.location.host}`;
+            const wsUrl = `${wsBase}/ws/phone-stream?pin=${encodeURIComponent(state.pin)}`;
             state.ws = new WebSocket(wsUrl);
             state.ws.binaryType = "arraybuffer";
 

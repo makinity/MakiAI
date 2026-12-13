@@ -1,0 +1,6 @@
+{
+  "rewrites": [
+    { "source": "/call", "destination": "/index.html" },
+    { "source": "/call/(.*)", "destination": "/$1" }
+  ]
+}
